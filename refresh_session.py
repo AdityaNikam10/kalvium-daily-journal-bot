@@ -35,6 +35,13 @@ def refresh():
     auth_state_path = "auth_state.json"
     user_data_dir = os.path.abspath(".chrome_profile")
     os.makedirs(user_data_dir, exist_ok=True)
+    for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        lock_file = os.path.join(user_data_dir, lock_name)
+        if os.path.islink(lock_file) or os.path.exists(lock_file):
+            try:
+                os.unlink(lock_file)
+            except OSError:
+                pass
 
     with sync_playwright() as p:
         # Launch Chrome with stealth flags to avoid Google's "browser or app not secure" block

@@ -1,15 +1,68 @@
+import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from daily_fill import india_date, reserve_attempt, validate_entry, wait_until_target_time
+from daily_fill import india_date, reserve_attempt, submit, validate_entry, wait_until_target_time
 
 
 class JournalGuardsTest(unittest.TestCase):
     def test_wait_until_target_time_no_wait_when_passed(self):
         # Target in past should not sleep
         wait_until_target_time(target_hour=0, target_minute=0, max_wait_seconds=60)
+
+    def test_missing_entry_without_auto_raises(self):
+        proc = subprocess.run(
+            [sys.executable, "daily_fill.py", "--entry", "nonexistent_entry_file.json"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("not found", proc.stderr + proc.stdout)
+
+    def test_invalid_auth_state_json_env_raises(self):
+        env = dict(os.environ)
+        env["AUTH_STATE_JSON"] = "{invalid-json"
+        proc = subprocess.run(
+            [sys.executable, "daily_fill.py", "--auto"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("not valid JSON", proc.stderr + proc.stdout)
+
+    def test_confirmed_state_skips_duplicate_submission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            auth = tmp / "auth.json"
+            auth.write_text("{}", encoding="utf-8")
+            state_dir = tmp / "state"
+            state_dir.mkdir()
+            today = india_date()
+            (state_dir / f"{today}.json").write_text(
+                json.dumps({"date": today, "status": "confirmed"}),
+                encoding="utf-8",
+            )
+            entry = {**self.entry(), "date": today}
+            # Should skip cleanly without launching Playwright or raising
+            submit(entry, "student@kalvium.community", auth, state_dir)
+
+    def test_attempting_state_blocks_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            auth = tmp / "auth.json"
+            auth.write_text("{}", encoding="utf-8")
+            state_dir = tmp / "state"
+            today = india_date()
+            reserve_attempt(state_dir, today)
+            entry = {**self.entry(), "date": today}
+            with self.assertRaises(ValueError):
+                submit(entry, "student@kalvium.community", auth, state_dir)
     def entry(self):
         return {"date": "2026-09-14", "attendance": "present", "tasks": "Implemented the project search filter.", "solved": "Fixed search state resetting on navigation.", "pending": "Keyboard navigation remains unfinished.", "plan": "Finish keyboard navigation and test it."}
 

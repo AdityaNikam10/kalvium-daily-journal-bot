@@ -37,13 +37,35 @@ jobs:
       - name: Run unit tests
         run: python -m unittest -v test_daily_fill.py
 
+      - name: Get India date
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        id: date
+        run: echo "ist_date=$(TZ=Asia/Kolkata date +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore submission state
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        uses: actions/cache/restore@v4
+        with:
+          path: .journal-state
+          key: journal-state-${{ steps.date.outputs.ist_date }}-
+          restore-keys: |
+            journal-state-${{ steps.date.outputs.ist_date }}-
+
       - name: Run Daily Journal Submission
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         env:
           EXPECTED_EMAIL: ${{ secrets.EXPECTED_EMAIL }}
           AUTH_STATE_JSON: ${{ secrets.AUTH_STATE_JSON }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
           python daily_fill.py --auto --submit
+
+      - name: Save submission state
+        if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && always()
+        uses: actions/cache/save@v4
+        with:
+          path: .journal-state
+          key: journal-state-${{ steps.date.outputs.ist_date }}-${{ github.run_id }}
 
       - name: Upload failure screenshot
         if: failure()

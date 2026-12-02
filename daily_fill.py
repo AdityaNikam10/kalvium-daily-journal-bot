@@ -31,8 +31,8 @@ def india_date(now=None):
     return now.astimezone(IST).date().isoformat()
 
 
-def wait_until_target_time(target_hour=16, target_minute=30, max_wait_seconds=900):
-    """If running shortly before target time (e.g. 16:20-16:30 IST), wait until target time."""
+def wait_until_target_time(target_hour=16, target_minute=30, max_wait_seconds=360):
+    """If running shortly before target time (e.g. 16:25-16:30 IST), wait until target time."""
     now = datetime.now(IST)
     target = now.replace(hour=target_hour, minute=target_minute, second=0, microsecond=0)
     diff = (target - now).total_seconds()
@@ -80,8 +80,16 @@ def submit(entry, expected_email, auth_state, state_dir):
     if not expected_email or "@" not in expected_email:
         raise ValueError("Set EXPECTED_EMAIL to the Google account that must submit this journal.")
     if not auth_state.is_file():
-        raise ValueError("Missing local Google session. Sign in using discover_form.py.")
-    if (state_dir / f"{entry['date']}.json").exists():
+        raise ValueError("Missing local Google session. Sign in using refresh_session.py or discover_form.py.")
+    state_file = state_dir / f"{entry['date']}.json"
+    if state_file.exists():
+        try:
+            state_data = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            state_data = {}
+        if state_data.get("status") == "confirmed":
+            print(f"Already confirmed journal submission for {entry['date']}; skipping.")
+            return
         raise ValueError("A local attempt already exists for this date; inspect it before retrying.")
 
     from playwright.sync_api import expect, sync_playwright
@@ -92,7 +100,10 @@ def submit(entry, expected_email, auth_state, state_dir):
             context = browser.new_context(storage_state=str(auth_state))
             page = context.new_page()
             page.goto(FORM_URL, wait_until="domcontentloaded")
-            if "accounts.google.com" in page.url:
+            if (
+                "accounts.google.com" in page.url
+                or page.get_by_text(re.compile(r"You need permission|Sign in to continue", re.IGNORECASE)).count() > 0
+            ):
                 raise ValueError(
                     "Google sign-in has expired. The session cookies in AUTH_STATE_JSON expired (Google Workspace session limit). "
                     "Please re-authenticate to refresh the session."
@@ -101,6 +112,11 @@ def submit(entry, expected_email, auth_state, state_dir):
             # Check if form was already submitted today (e.g. limit 1 response)
             already_done = re.compile(r"already responded|fill out this form only once", re.IGNORECASE)
             if page.get_by_text(already_done).count() > 0:
+                state_dir.mkdir(parents=True, exist_ok=True)
+                state_file.write_text(
+                    json.dumps({"date": entry["date"], "status": "confirmed", "confirmed_at": datetime.now(IST).isoformat()}),
+                    encoding="utf-8",
+                )
                 print(f"[✓] Today's journal has already been submitted for {entry['date']}.")
                 return
 
@@ -120,7 +136,7 @@ def submit(entry, expected_email, auth_state, state_dir):
             present_radio = page.get_by_role("radio", name=re.compile("working day.*present", re.IGNORECASE))
             if present_radio.count() == 0:
                 present_radio = page.get_by_role("radio", name="It was a working day, and I was present", exact=True)
-            expect(present_radio.first).to_be_visible()
+            expect(present_radio.first).to_be_visible(timeout=15000)
             if present_radio.first.get_attribute("aria-checked") != "true":
                 present_radio.first.click()
             page.get_by_role("button", name="Next", exact=True).click()
@@ -140,8 +156,8 @@ def submit(entry, expected_email, auth_state, state_dir):
                     expect(answer).to_have_value(entry[key])
             page.get_by_role("button", name="Next", exact=True).click()
             submit_button = page.get_by_role("button", name="Submit", exact=True)
-            expect(submit_button).to_be_visible()
-            expect(submit_button).to_be_enabled()
+            expect(submit_button).to_be_visible(timeout=15000)
+            expect(submit_button).to_be_enabled(timeout=15000)
 
             # Recheck date immediately before the irreversible action.
             validate_entry(entry)
@@ -193,20 +209,24 @@ def main():
     try:
         if args.entry.exists():
             entry = validate_entry(json.loads(args.entry.read_text(encoding="utf-8")))
-        elif args.auto or not args.entry.exists():
+        elif args.auto:
             print("No journal_entry.json found; using standing default responses.")
             entry = validate_entry(get_default_entry())
         else:
             raise ValueError(f"Entry file '{args.entry}' not found.")
 
-        # If AUTH_STATE_JSON env var is set, create or update auth_state file
+        # If AUTH_STATE_JSON env var is set, validate and write auth_state file
         auth_state_env = os.environ.get("AUTH_STATE_JSON", "").strip()
         if auth_state_env:
+            try:
+                json.loads(auth_state_env)
+            except json.JSONDecodeError as exc:
+                raise ValueError("AUTH_STATE_JSON is not valid JSON. Re-authenticate via refresh_session.py.") from exc
             args.auth_state.write_text(auth_state_env, encoding="utf-8")
 
         if args.submit:
-            if not args.no_wait and (os.environ.get("GITHUB_EVENT_NAME") == "schedule" or args.auto):
-                wait_until_target_time(16, 30)
+            if not args.no_wait and os.environ.get("GITHUB_EVENT_NAME") == "schedule":
+                wait_until_target_time(16, 30, max_wait_seconds=360)
             submit(entry, os.environ.get("EXPECTED_EMAIL", ""), args.auth_state, args.state_dir)
         else:
             print(f"Validated entry for {entry['date']}; nothing submitted.")
